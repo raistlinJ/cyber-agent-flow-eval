@@ -17,6 +17,12 @@ and calls this evaluator. The evaluator remains usable standalone and owns trial
 scheduling, workers, scoring and dataset export. In Proxmox mode both coordinators
 run on the host; only the thin worker and CAF engine run inside participant-vm.
 
+On VMware Fusion, large uploads and downloads automatically use a short-lived,
+certificate-pinned TLS connection over an existing VMware host adapter, with
+SHA-256 verification. VMware Tools remains the command channel and file-transfer
+fallback. No reprovisioning, shared folders or SSH are required. See the
+[Fusion setup and transfer options](../cyber-agent-flow-orchestrator/docs/fusion.md).
+
 The figure below shows the current host orchestration and evaluator architecture. The
 [orchestrator architecture and examples](../cyber-agent-flow-orchestrator/README.md)
 show the enclosing lab workflow.
@@ -369,21 +375,27 @@ chunks and exec-status polling. The orchestrator uses it to recheck PVE user/VM
 access. Standalone evaluator calls remain trusted host/local CLI operations unless
 the caller explicitly supplies this context. No PVE ticket is staged into a guest.
 
-Version 0.4.2 optimizes Proxmox uploads: 512 KiB chunks go through
+Proxmox uploads use 700 KiB chunks through
 `qm guest exec --pass-stdin`, with a short synchronous wait for each write. If
 the write is still running, the existing PID is polled without retransmitting
 the chunk. The base64 JSON request stays below the documented 1 MiB stdin limit
-and payloads are not passed as command-line arguments. The final guest file size
-and SHA-256 must match before the transfer succeeds. Downloads remain at 16 KiB
-to respect QGA's captured-output limit. Authorization callbacks still run before
-every host `qm` invocation, including each write and any fallback status poll.
+and payloads are not passed as command-line arguments. The final write verifies
+and returns the guest file size and SHA-256, removing a separate checksum RPC.
+Downloads start at 512 KiB per read, 32 times the former size; if an older QGA or
+Proxmox build reports truncated output, the transport halves the safe read size
+and reuses it for the rest of the file. Authorization callbacks still run before
+every host `qm` invocation, including each chunk and fallback status poll.
 
-For a 3,213,005-byte bundle, seven writes plus the final checksum require nine
-host invocations when writes finish synchronously, compared with at least 396
-previously. Local integration tests run the actual Python guest helper with
-simulated `qm` transport; live Proxmox timing is not yet measured. Update the host
-evaluator checkout and restart its caller to use this path. There is no additional
+Fusion uses native VMware Tools copies in both directions. Uploads land at a
+private temporary path, then a privileged helper verifies owner, size, and SHA-256
+before atomically publishing the destination. Update the host evaluator checkout
+and restart its caller to use these paths. There is no additional
 guest install, network connection or persistent daemon.
+
+Trial startup packages the five evaluator modules and two public trial inputs into
+one compressed archive. The guest validates the exact seven-member allowlist and
+expanded size before publishing any file. This replaces seven independently
+checksummed transfers with one transfer plus one extraction operation.
 
 See [Proxmox's `qm guest exec` documentation](https://github.com/proxmox/pve-docs/blob/master/generated/qm.1-synopsis.adoc)
 for stdin and synchronous-execution limits.
@@ -510,7 +522,9 @@ Checkpoint evidence is frozen under `progress-checks/turn-XXXX/`, with hashes an
 
 Judge completions stream into `judge-events.jsonl` (including provider-emitted reasoning when available). Intermediate reviews retain their own streams under `progress-checks/`. Failed or truncated streams never count as a verdict. Servers that return a normal JSON response are also supported.
 
-Fusion downloads use one native VMware Tools file copy with size and SHA-256 verification. Intermediate progress audits record snapshot-transfer and judge-review timings separately so transfer delays cannot be mistaken for slow inference.
+Fusion transfers use one native VMware Tools file copy in either direction with
+size and SHA-256 verification. Intermediate progress audits record snapshot-transfer
+and judge-review timings separately so transfer delays cannot be mistaken for slow inference.
 
 
 Participant `execution.wall_seconds` measures active worker time. Waiting for the

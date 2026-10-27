@@ -130,6 +130,53 @@ def test_fusion_download_rejects_oversize_before_copy(config,monkeypatch):
         agent.get(9403,'/trial/evidence.zip')
 
 
+def test_fusion_upload_copies_once_then_commits_verified_file(config,tmp_path,monkeypatch):
+    import hashlib
+    import shutil
+    content=b'native upload'*50000
+    destination=tmp_path/'guest'/'payload.zip';destination.parent.mkdir()
+    agent=GuestAgent(config);copies=[];rpc=[]
+    def run(vmid,op,*args,**kwargs):
+        copies.append(op)
+        if op=='copyFileFromHostToGuest':shutil.copyfile(args[0],args[1])
+        elif op=='deleteFileInGuest':Path(args[0]).unlink(missing_ok=True)
+    def call(vmid,op,**data):
+        rpc.append(op)
+        assert op=='commit_upload' and data['export_user']=='participant'
+        assert data['size']==len(content) and data['sha256']==hashlib.sha256(content).hexdigest()
+        shutil.move(data['source'],data['path'])
+        return {'size':data['size'],'sha256':data['sha256']}
+    monkeypatch.setattr(agent,'_run',run);monkeypatch.setattr(agent,'call',call)
+    agent.put(9403,str(destination),content)
+    assert destination.read_bytes()==content
+    assert rpc==['commit_upload']
+    assert copies==['copyFileFromHostToGuest','deleteFileInGuest']
+
+
+def test_fusion_upload_retains_chunk_protocol_for_specialized_helpers(config,monkeypatch):
+    calls=[]
+    monkeypatch.setattr(GuestAgent,'put',lambda self,vmid,path,content:calls.append((vmid,path,content)))
+    agent=FusionGuestAgent(config);agent.script='specialized helper without native upload support'
+    agent.put(9403,'/tmp/destination',b'payload')
+    assert calls==[(9403,'/tmp/destination',b'payload')]
+
+
+def test_guest_native_upload_commit_is_private_atomic_and_verified(tmp_path):
+    import hashlib,os,pwd
+    from cyber_agent_flow_eval import guest_agent
+    user=pwd.getpwuid(os.getuid()).pw_name
+    source=Path('/tmp')/('caf-fusion-upload-'+os.urandom(8).hex())
+    destination=tmp_path/'result'
+    content=b'verified native upload'
+    source.write_bytes(content)
+    try:
+        identity={'size':len(content),'sha256':hashlib.sha256(content).hexdigest()}
+        assert guest_agent.dispatch(dict(op='commit_upload',source=str(source),path=str(destination),export_user=user,**identity))==identity
+        assert destination.read_bytes()==content and not source.exists()
+        assert destination.stat().st_mode & 0o777==0o644
+    finally:source.unlink(missing_ok=True)
+
+
 def test_guest_export_is_private_bounded_and_snapshot_stable(tmp_path):
     import os,pwd,hashlib
     from cyber_agent_flow_eval import guest_agent

@@ -7,7 +7,9 @@ import subprocess
 import tempfile
 import time
 import uuid
+from . import guest_agent
 from .proxmox import GuestAgent, ProxmoxBackend
+from .fusion_transfer import MIN_NETWORK_BYTES, NETWORK_MARKER, TransferUnavailable, endpoint, transfer_host
 
 DEFAULT_VMRUN = '/Applications/VMware Fusion.app/Contents/Library/vmrun'
 
@@ -31,6 +33,16 @@ def inventory(path):
         seen.add(vmx.resolve())
         if not isinstance(row.get('username'), str) or not row['username'] or not isinstance(row.get('password'), str) or not row['password'] or '\n' in row['password']:
             raise ValueError('Fusion guest login credentials are required')
+        if 'transfer_host' in row and row['transfer_host'] is not False:
+            import ipaddress
+            try:
+                if not isinstance(row['transfer_host'], str):
+                    raise ValueError()
+                host = ipaddress.IPv4Address(row['transfer_host'])
+                if host.is_unspecified or host.is_multicast or host.is_loopback:
+                    raise ValueError()
+            except (ValueError, TypeError):
+                raise ValueError('Fusion transfer_host must be an IPv4 VMware host-adapter address or false') from None
     return data['vms']
 
 
@@ -44,6 +56,44 @@ def vm_lock_path(config, vmid):
 
 
 class FusionGuestAgent(GuestAgent):
+    def _network_transfer(self, vmid, path, *, content=None):
+        if NETWORK_MARKER not in self.script:
+            return None
+        if self.authorize:
+            self.authorize(['guest', 'exec', vmid])
+        hosts = self.__dict__.setdefault('_transfer_hosts', {})
+        row = inventory(self.config['inventory_file'])[str(vmid)]
+        if vmid not in hosts:
+            hosts[vmid] = transfer_host(row)
+        host = hosts[vmid]
+        if host is None:
+            return None
+        direction = 'download' if content is None else 'upload'
+        try:
+            with endpoint(host, direction, limit=self.config['max_transfer_bytes'], content=content,
+                          progress=getattr(self, 'transfer_progress', None),
+                          timeout=self.config['command_timeout']) as channel:
+                data = {key: channel[key] for key in ('host', 'port', 'certificate', 'token')}
+                if content is not None:
+                    data.update(size=len(content), sha256=hashlib.sha256(content).hexdigest())
+                identity = self.call(vmid, 'network_transfer', direction=direction, path=path,
+                                     export_user=row['username'], limit=self.config['max_transfer_bytes'],
+                                     transfer_timeout=self.config['command_timeout'], **data)
+                if identity == {'unavailable': True}:
+                    hosts[vmid] = None
+                    return None
+                if content is None:
+                    if channel['state']['identity'] != identity:
+                        raise ValueError('Guest network download checksum mismatch')
+                    return channel['received'].read_bytes()
+                expected = {'size': len(content), 'sha256': data['sha256']}
+                if identity != expected:
+                    raise ValueError('Guest network upload checksum mismatch')
+                return identity
+        except TransferUnavailable:
+            hosts[vmid] = None
+            return None
+
     def qm(self, args, *, fusion_status=None, **kwargs):
         # Existing host observers wrap this method. Fusion publishes logical RPC
         # status here so stage output streaming works without invoking qm.
@@ -134,7 +184,10 @@ os.replace(source+'.result.tmp',source+'.result')
                 except ValueError:pass
 
     def get(self, vmid, path):
-        """One native copy of a private snapshot instead of per-16 KiB RPCs."""
+        """Use ephemeral TLS, falling back to one native snapshot copy."""
+        content = self._network_transfer(vmid, path)
+        if content is not None:
+            return content
         row = inventory(self.config['inventory_file'])[str(vmid)]
         identity = self.call(vmid, 'stat', path=path, limit=self.config['max_transfer_bytes'],
                              export_user=row['username'])
@@ -158,6 +211,38 @@ os.replace(source+'.result.tmp',source+'.result')
                 return content
         finally:
             self._run(vmid,'deleteFileInGuest',exported)
+
+    def put(self, vmid, path, content):
+        """Use ephemeral TLS for bulk data, with a verified native fallback."""
+        # Orchestrator features may replace the default helper with a narrowly
+        # scoped script. Keep its existing write protocol unless it explicitly
+        # advertises the native commit operation.
+        if guest_agent.NATIVE_UPLOAD_MARKER not in self.script:
+            return super().put(vmid, path, content)
+        if len(content) > self.config['max_transfer_bytes']:
+            raise ValueError('Upload exceeds max_transfer_bytes')
+        if len(content) >= MIN_NETWORK_BYTES and self._network_transfer(vmid, path, content=content) is not None:
+            return
+        row = inventory(self.config['inventory_file'])[str(vmid)]
+        identity = {'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+        remote = '/tmp/caf-fusion-upload-' + uuid.uuid4().hex
+        with tempfile.TemporaryDirectory(prefix='caf-fusion-upload-') as folder:
+            local = Path(folder) / 'payload'
+            local.write_bytes(content)
+            local.chmod(0o600)
+            try:
+                self._run(vmid, 'copyFileFromHostToGuest', local, remote)
+                result = self.call(
+                    vmid, 'commit_upload', source=remote, path=path,
+                    export_user=row['username'], **identity,
+                )
+                if result != identity:
+                    raise ValueError('Guest upload checksum mismatch')
+            finally:
+                try:
+                    self._run(vmid, 'deleteFileInGuest', remote)
+                except ValueError:
+                    pass
 
 
 class FusionBackend(ProxmoxBackend):

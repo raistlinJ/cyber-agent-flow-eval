@@ -22,14 +22,26 @@ import zipfile
 
 
 OUTPUT_FILES = {'result.json', 'messages.json', 'checkpoint.json', 'events.jsonl', 'worker.log'}
+INPUT_FILES = {
+    'cyber_agent_flow_eval/__init__.py',
+    'cyber_agent_flow_eval/worker.py',
+    'cyber_agent_flow_eval/execution_service.py',
+    'cyber_agent_flow_eval/engine.py',
+    'cyber_agent_flow_eval/storage.py',
+    'attempt/input.json',
+    'attempt/catalog.json',
+}
 CONTROL_DIR = Path('/run/cyber-agent-flow-eval')
 MAINTENANCE_LOCK = Path('/run/caf-application-maintenance.lock')
 MAINTENANCE_PENDING = Path('/var/lib/caf-application-maintenance.pending')
 RPC_INPUT_LIMIT = 1024 * 1024
+NATIVE_UPLOAD_MARKER = 'caf-native-upload-v1'
+NETWORK_TRANSFER_MARKER = 'caf-fusion-network-transfer-v1'
 # Host startup checks this contract before it dispatches work to a VM. Helpers
 # are sent from the host; no persistent guest-side evaluator install is needed.
 SUPPORTED_OPERATIONS = frozenset({
-    'hint_request', 'hint_reply', 'probe', 'mkdir', 'write', 'stat', 'read',
+    'hint_request', 'hint_reply', 'probe', 'mkdir', 'write', 'commit_upload', 'network_transfer',
+    'unpack_inputs', 'stat', 'read',
     'unlink', 'start', 'preflight', 'status', 'stop', 'pack', 'hook',
     'route_targets',
 })
@@ -69,6 +81,91 @@ def file_identity(path):
         for chunk in iter(lambda: stream.read(65536), b''):
             h.update(chunk)
     return {'size': path.stat().st_size, 'sha256': h.hexdigest()}
+
+
+def network_transfer(data):
+    """A one-shot, certificate-pinned bulk transfer bootstrapped through Tools."""
+    import http.client
+    import ssl
+    import socket
+    host = str(ipaddress.IPv4Address(data['host']))
+    port, limit = data['port'], data['limit']
+    direction, token = data['direction'], data['token']
+    if (type(port) is not int or not 1 <= port <= 65535
+            or type(limit) is not int or limit < 0
+            or direction not in {'upload', 'download'}
+            or not re.fullmatch(r'[0-9a-f]{64}', token)):
+        raise ValueError('Invalid Fusion network transfer')
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cadata=data['certificate'])
+    connection = http.client.HTTPSConnection(host, port, context=context, timeout=2)
+    try:
+        try:
+            connection.connect()
+        except ssl.SSLError:
+            raise  # A certificate failure must never trigger a downgrade.
+        except (OSError, socket.timeout):
+            return {'unavailable': True}
+        connection.sock.settimeout(data.get('transfer_timeout', 30))
+        path = Path(data['path'])
+        digest, size = hashlib.sha256(), 0
+        if direction == 'upload':
+            expected = {'size': data['size'], 'sha256': data['sha256']}
+            if (type(expected['size']) is not int or not 0 <= expected['size'] <= limit
+                    or not re.fullmatch(r'[0-9a-f]{64}', expected['sha256'])
+                    or path.exists() or path.is_symlink() or not path.parent.is_dir()):
+                raise ValueError('Invalid network upload destination or identity')
+            connection.request('GET', '/'+token)
+            response = connection.getresponse()
+            if response.status != 200 or response.getheader('Content-Length') != str(expected['size']):
+                raise ValueError('Unexpected network upload response')
+            fd, staging = tempfile.mkstemp(prefix='.caf-fusion-upload-', dir=path.parent)
+            staging = Path(staging)
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    while block := response.read(min(1024*1024, expected['size']-size+1)):
+                        size += len(block)
+                        if size > expected['size']:
+                            raise ValueError('Network upload exceeds expected size')
+                        digest.update(block)
+                        stream.write(block)
+                    stream.flush()
+                    user = pwd.getpwnam(data['export_user'])
+                    os.fchown(stream.fileno(), user.pw_uid, user.pw_gid)
+                    os.fchmod(stream.fileno(), 0o644)
+                identity = {'size': size, 'sha256': digest.hexdigest()}
+                if identity != expected:
+                    raise ValueError('Network upload checksum mismatch')
+                # Exclusive publication avoids overwriting a destination created
+                # during transfer. Staging is on the same filesystem.
+                os.link(staging, path)
+                return identity
+            finally:
+                staging.unlink(missing_ok=True)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise ValueError('Download requires a bounded regular file')
+            connection.putrequest('POST', '/'+token)
+            connection.putheader('Content-Length', str(info.st_size))
+            connection.endheaders()
+            while size < info.st_size:
+                block = stream.read(min(1024*1024, info.st_size-size))
+                if not block:
+                    raise ValueError('Guest file changed during transfer')
+                digest.update(block)
+                connection.send(block)
+                size += len(block)
+            if stream.read(1) or os.fstat(stream.fileno()).st_size != info.st_size:
+                raise ValueError('Guest file changed during transfer')
+            response = connection.getresponse()
+            if response.status != 200 or response.read(3) != b'OK':
+                raise ValueError('Network download was not acknowledged')
+        return {'size': size, 'sha256': digest.hexdigest()}
+    finally:
+        connection.close()
 
 
 def service_status(unit):
@@ -182,7 +279,65 @@ print(json.dumps({'python': sys.version, 'executable': sys.executable, 'dependen
             stream.seek(data['offset'])
             stream.write(payload)
         path.chmod(0o644)
+        if 'size' in data or 'sha256' in data:
+            if (type(data.get('size')) is not int or data['size'] < 0
+                    or not re.fullmatch(r'[0-9a-f]{64}', data.get('sha256', ''))):
+                raise ValueError('Invalid final upload identity')
+            result = file_identity(path)
+            if result != {'size': data['size'], 'sha256': data['sha256']}:
+                raise ValueError('Guest upload checksum mismatch')
+            return result
         return {}
+    if op == 'commit_upload':
+        source = Path(data['source'])
+        path = Path(data['path'])
+        user = pwd.getpwnam(data['export_user'])
+        expected = {'size': data.get('size'), 'sha256': data.get('sha256')}
+        if (type(expected['size']) is not int or expected['size'] < 0
+                or not re.fullmatch(r'[0-9a-f]{64}', expected['sha256'] or '')
+                or not str(source).startswith('/tmp/caf-fusion-upload-')
+                or source.is_symlink() or not source.is_file()
+                or source.stat().st_uid != user.pw_uid
+                or path.exists() or path.is_symlink() or not path.parent.is_dir()):
+            raise ValueError('Invalid native upload staging file')
+        if file_identity(source) != expected:
+            raise ValueError('Native upload checksum mismatch')
+        os.replace(source, path)
+        path.chmod(0o644)
+        return expected
+    if op == 'unpack_inputs':
+        archive = Path(data['path'])
+        root = Path(data['destination'])
+        if (archive.is_symlink() or not archive.is_file() or not root.is_dir()
+                or archive.parent != root or archive.stat().st_size > data['limit']):
+            raise ValueError('Invalid trial input archive')
+        created = []
+        try:
+            with zipfile.ZipFile(archive) as bundle:
+                entries = bundle.infolist()
+                names = [entry.filename for entry in entries]
+                if (len(entries) != len(INPUT_FILES) or set(names) != INPUT_FILES
+                        or len(names) != len(set(names))
+                        or any(entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == stat.S_IFLNK
+                               for entry in entries)
+                        or sum(entry.file_size for entry in entries) > data['limit']):
+                    raise ValueError('Trial input archive has unexpected members')
+                for entry in entries:
+                    target = root / entry.filename
+                    if (target.exists() or target.is_symlink()
+                            or not target.resolve().is_relative_to(root.resolve())):
+                        raise ValueError('Trial input archive would overwrite or escape its workspace')
+                for entry in entries:
+                    target = root / entry.filename
+                    with target.open('xb') as stream:
+                        stream.write(bundle.read(entry))
+                    target.chmod(0o644)
+                    created.append(target)
+            return {'files': len(created), 'bytes': sum(path.stat().st_size for path in created)}
+        except BaseException:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
     if op == 'stat':
         path = Path(data['path'])
         if not path.is_file() or path.is_symlink():
@@ -397,6 +552,8 @@ print(json.dumps({'python': sys.version, 'executable': sys.executable, 'dependen
 def dispatch(data):
     # Serialize launches with offline application maintenance, including after a
     # host disconnect. Existing units are checked by the maintenance helper.
+    if data.get('op') == 'network_transfer':
+        return network_transfer(data)
     if data.get('op') not in ('start', 'hook'):
         return _dispatch(data)
     with MAINTENANCE_LOCK.open('a') as stream:

@@ -4,6 +4,11 @@ The evaluator coordinator runs on the Proxmox node hosting the lab VMs. It uses
 `qm guest exec` and `qm guest exec-status` to execute short Python helpers through
 QEMU Guest Agent. Files travel as bounded, checksummed binary chunks over that
 same channel. Neither SSH nor guest IP addresses are used for orchestration.
+Uploads use 700 KiB chunks and verify the whole file with the final acknowledgement.
+Downloads begin at 512 KiB per guest operation and automatically reduce the chunk
+only when the installed QGA/Proxmox combination reports captured-output truncation.
+The evaluator's seven worker/input files are compressed into one allowlisted
+archive for each trial, transferred once, and verified before guest execution.
 
 See the [updated architecture PNG](../scenarioforge_cyber-agent-flow.png) and
 [three runnable examples](../examples/README.md), including a small HTTP fixture

@@ -1,5 +1,6 @@
 import base64
 from contextlib import nullcontext
+import hashlib
 import io
 import json
 import os
@@ -15,7 +16,7 @@ import yaml
 from cyber_agent_flow_eval import backends, guest_agent
 from cyber_agent_flow_eval.backends import resolve_backend
 from cyber_agent_flow_eval.engine import runtime_identity
-from cyber_agent_flow_eval.proxmox import CHUNK, UPLOAD_CHUNK, GuestAgent, ProxmoxBackend, unpack
+from cyber_agent_flow_eval.proxmox import CHUNK, MIN_DOWNLOAD_CHUNK, UPLOAD_CHUNK, GuestAgent, ProxmoxBackend, unpack
 from cyber_agent_flow_eval.runner import CleanupError, PreparationError, run, source_identity
 from cyber_agent_flow_eval.spec import resolve
 from cyber_agent_flow_eval.storage import read_json, write_json
@@ -126,6 +127,8 @@ def test_remote_run_stages_public_data_collects_scores_and_resumes(remote_spec, 
         'preparing', 'uploading', 'starting', 'executing', 'stopping', 'collecting', 'collected']
     assert transport['execution_started_at'] <= transport['updated_at']
     uploads = [base64.b64decode(data['content']) for _, op, data in agent.calls if op == 'write']
+    assert len([1 for _, op, _ in agent.calls if op == 'unpack_inputs']) == 2
+    assert len(uploads) == 2  # One compressed input transfer per repetition.
     assert b'FLAG{private}' not in b''.join(uploads)
     assert b'hidden-objective' not in b''.join(uploads)
     for row in rows:
@@ -166,8 +169,31 @@ def test_binary_chunk_transfer_and_integrity(config, tmp_path):
     content = os.urandom(UPLOAD_CHUNK * 3 + 7)
     path = str(tmp_path / "file with ' quotes and spaces")
     agent.put(9403, path, content)
-    assert agent.get(9403, path) == content
     assert len([1 for _, op, _ in agent.calls if op == 'write']) == 4
+    assert not [1 for _, op, _ in agent.calls if op == 'stat']
+    before_download = len(agent.calls)
+    assert agent.get(9403, path) == content
+    download_calls = agent.calls[before_download:]
+    assert len([1 for _, op, _ in download_calls if op == 'stat']) == 1
+    assert len([1 for _, op, _ in download_calls if op == 'read']) == (len(content) + CHUNK - 1) // CHUNK
+
+
+def test_download_adapts_once_to_smaller_qga_capture_limit(config):
+    content = os.urandom(CHUNK + MIN_DOWNLOAD_CHUNK)
+    agent = GuestAgent(config)
+    lengths = []
+    def call(vmid, op, **data):
+        if op == 'stat':
+            return {'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+        lengths.append(data['length'])
+        if data['length'] > 64 * 1024:
+            raise ValueError('Guest agent truncated command output')
+        block = content[data['offset']:data['offset'] + data['length']]
+        return {'content': base64.b64encode(block).decode()}
+    agent.call = call
+    assert agent.get(9403, '/evidence.zip') == content
+    assert lengths[:4] == [CHUNK, CHUNK // 2, CHUNK // 4, CHUNK // 8]
+    assert max(lengths[4:]) == 64 * 1024
 
 
 def test_download_rejects_changed_file(config, tmp_path, monkeypatch):
@@ -183,6 +209,23 @@ def test_download_rejects_changed_file(config, tmp_path, monkeypatch):
     monkeypatch.setattr(agent, 'call', tamper)
     with pytest.raises(ValueError, match='checksum mismatch'):
         agent.get(9403, str(path))
+
+
+def test_trial_input_archive_rejects_unknown_members_before_writing(tmp_path):
+    root = tmp_path / 'trial'
+    (root / 'cyber_agent_flow_eval').mkdir(parents=True)
+    (root / 'attempt').mkdir()
+    archive = root / 'inputs.zip'
+    with zipfile.ZipFile(archive, 'w') as bundle:
+        for name in guest_agent.INPUT_FILES:
+            bundle.writestr(name, b'expected')
+        bundle.writestr('unexpected.txt', b'no')
+    with pytest.raises(ValueError, match='unexpected members'):
+        guest_agent.dispatch({
+            'op': 'unpack_inputs', 'path': str(archive),
+            'destination': str(root), 'limit': 1024 * 1024,
+        })
+    assert not any(path.is_file() for path in (root / 'attempt').iterdir())
 
 
 def test_qm_uses_argv_async_polling_and_checks_truncation(config, monkeypatch):
@@ -233,7 +276,7 @@ def test_stdin_upload_runs_real_helper_with_bounded_input_and_fewer_dispatches(c
     agent.put(9403, str(destination), content)
     assert destination.read_bytes() == content
     writes = max(1, (size + UPLOAD_CHUNK - 1) // UPLOAD_CHUNK)
-    assert len(commands) == writes + 2  # One completed exec/write, then stat + status.
+    assert len(commands) == writes  # The final write returns the verified identity.
     assert len(guards) == len(commands)
     assert len([cmd for cmd in commands if '--pass-stdin' in cmd]) == writes
 

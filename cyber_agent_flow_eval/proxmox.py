@@ -16,8 +16,9 @@ import zipfile
 from . import guest_agent
 from .storage import read_json, write_json
 
-CHUNK = 16 * 1024  # Base64 output stays well below QGA's captured-output limit.
-UPLOAD_CHUNK = 512 * 1024  # Base64 JSON stays below qm --pass-stdin's 1 MiB limit.
+MIN_DOWNLOAD_CHUNK = 16 * 1024
+CHUNK = 512 * 1024  # Base64 JSON remains below the 1 MiB QGA response boundary.
+UPLOAD_CHUNK = 700 * 1024  # Base64 JSON stays below qm --pass-stdin's 1 MiB limit.
 
 
 _authorization = ContextVar('proxmox_authorization', default=None)
@@ -102,11 +103,16 @@ class GuestAgent:
     def put(self, vmid, path, content):
         if len(content) > self.config['max_transfer_bytes']:
             raise ValueError('Upload exceeds max_transfer_bytes')
+        expected = {'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
         for offset in range(0, max(1, len(content)), UPLOAD_CHUNK):
-            self.call(vmid, 'write', path=path, offset=offset,
-                      content=base64.b64encode(content[offset:offset + UPLOAD_CHUNK]).decode())
-        identity = self.call(vmid, 'stat', path=path, limit=self.config['max_transfer_bytes'])
-        if identity != {'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}:
+            block = content[offset:offset + UPLOAD_CHUNK]
+            final = offset + len(block) == len(content)
+            identity = self.call(
+                vmid, 'write', path=path, offset=offset,
+                content=base64.b64encode(block).decode(),
+                **(expected if final else {}),
+            )
+        if identity != expected:
             raise ValueError('Guest upload checksum mismatch')
 
     def get(self, vmid, path):
@@ -115,12 +121,24 @@ class GuestAgent:
         if type(size) is not int or not 0 <= size <= self.config['max_transfer_bytes']:
             raise ValueError('Download exceeds max_transfer_bytes')
         content = bytearray()
-        for offset in range(0, size, CHUNK):
-            block = self.call(vmid, 'read', path=path, offset=offset, length=min(CHUNK, size - offset))
+        offset, chunk = 0, CHUNK
+        while offset < size:
+            length = min(chunk, size - offset)
+            try:
+                block = self.call(vmid, 'read', path=path, offset=offset, length=length)
+            except ValueError as exc:
+                # Older QGA/Proxmox combinations can cap captured output below
+                # the current API boundary. A read is side-effect free, so
+                # safely discover a smaller size once and reuse it.
+                if 'truncated' not in str(exc).lower() or length <= MIN_DOWNLOAD_CHUNK:
+                    raise
+                chunk = max(MIN_DOWNLOAD_CHUNK, chunk // 2)
+                continue
             decoded = base64.b64decode(block['content'], validate=True)
-            if len(decoded) != min(CHUNK, size - offset):
+            if len(decoded) != length:
                 raise ValueError('Guest download was incomplete')
             content.extend(decoded)
+            offset += length
         if hashlib.sha256(content).hexdigest() != identity['sha256']:
             raise ValueError('Guest download checksum mismatch; file changed during transfer')
         return bytes(content)
@@ -302,15 +320,28 @@ class ProxmoxBackend:
         checkpoint('preparing')
         self.agent.call(self.vmid, 'mkdir', path=record['path'], user=self.config['user'])
         package = Path(__file__).resolve().parent
-        uploads = [(record['path'] + '/cyber_agent_flow_eval/' + name, (package / name).read_bytes())
-                   for name in ('__init__.py', 'worker.py', 'execution_service.py', 'engine.py', 'storage.py')]
-        uploads += [(record['path'] + '/attempt/' + name, (directory / name).read_bytes()) for name in ('input.json', 'catalog.json')]
-        checkpoint('uploading', files_uploaded=0, files_total=len(uploads), bytes_uploaded=0,
-                   bytes_total=sum(len(content) for _, content in uploads))
-        for path, content in uploads:
-            self.agent.put(self.vmid, path, content)
-            checkpoint('uploading', files_uploaded=record['files_uploaded'] + 1,
-                       bytes_uploaded=record['bytes_uploaded'] + len(content))
+        inputs = [('cyber_agent_flow_eval/' + name, (package / name).read_bytes())
+                  for name in ('__init__.py', 'worker.py', 'execution_service.py', 'engine.py', 'storage.py')]
+        inputs += [('attempt/' + name, (directory / name).read_bytes()) for name in ('input.json', 'catalog.json')]
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED, allowZip64=False) as archive:
+            for name, content in inputs:
+                archive.writestr(name, content)
+        content = stream.getvalue()
+        remote_archive = record['path'] + '/inputs.zip'
+        checkpoint('uploading', files_uploaded=0, files_total=len(inputs), bytes_uploaded=0,
+                   bytes_total=len(content), uncompressed_input_bytes=sum(len(value) for _, value in inputs))
+        try:
+            self.agent.put(self.vmid, remote_archive, content)
+            result = self.agent.call(
+                self.vmid, 'unpack_inputs', path=remote_archive, destination=record['path'],
+                limit=self.config['max_transfer_bytes'],
+            )
+            if result != {'files': len(inputs), 'bytes': sum(len(value) for _, value in inputs)}:
+                raise ValueError('Guest trial input extraction did not verify every file')
+            checkpoint('uploading', files_uploaded=len(inputs), bytes_uploaded=len(content))
+        finally:
+            self.agent.call(self.vmid, 'unlink', path=remote_archive)
         if hint_controller and hint_controller.monitor:
             hint_controller.monitor.snapshot = lambda destination: self.progress_snapshot(record, destination)
         started = time.monotonic()
