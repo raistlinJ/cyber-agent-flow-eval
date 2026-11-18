@@ -161,20 +161,49 @@ def test_fusion_upload_retains_chunk_protocol_for_specialized_helpers(config,mon
     assert calls==[(9403,'/tmp/destination',b'payload')]
 
 
-def test_guest_native_upload_commit_is_private_atomic_and_verified(tmp_path):
-    import hashlib,os,pwd
+def test_guest_native_upload_commit_is_private_atomic_and_verified(tmp_path, monkeypatch):
+    import errno,hashlib,os,pwd
     from cyber_agent_flow_eval import guest_agent
     user=pwd.getpwuid(os.getuid()).pw_name
     source=Path('/tmp')/('caf-fusion-upload-'+os.urandom(8).hex())
     destination=tmp_path/'result'
     content=b'verified native upload'
     source.write_bytes(content)
+    original_link = os.link
+    publications = []
+    def cross_device_rename(*args, **kwargs):
+        raise OSError(errno.EXDEV, 'Invalid cross-device link')
+    def same_filesystem_publish(staging, destination, **kwargs):
+        assert Path(staging).parent == Path(destination).parent
+        publications.append((staging, destination))
+        return original_link(staging, destination, **kwargs)
+    monkeypatch.setattr(guest_agent.os, 'replace', cross_device_rename)
+    monkeypatch.setattr(guest_agent.os, 'link', same_filesystem_publish)
     try:
         identity={'size':len(content),'sha256':hashlib.sha256(content).hexdigest()}
         assert guest_agent.dispatch(dict(op='commit_upload',source=str(source),path=str(destination),export_user=user,**identity))==identity
         assert destination.read_bytes()==content and not source.exists()
         assert destination.stat().st_mode & 0o777==0o644
+        assert len(publications) == 1
+        assert not list(tmp_path.glob('.caf-fusion-commit-*'))
     finally:source.unlink(missing_ok=True)
+
+
+def test_native_upload_checksum_failure_keeps_destination_absent_and_removes_staging(tmp_path):
+    import os,pwd
+    from cyber_agent_flow_eval import guest_agent
+    source=Path('/tmp')/('caf-fusion-upload-'+os.urandom(8).hex())
+    source.write_bytes(b'changed payload')
+    destination=tmp_path/'result'
+    try:
+        with pytest.raises(ValueError, match='checksum mismatch'):
+            guest_agent.dispatch(dict(op='commit_upload',source=str(source),path=str(destination),
+                export_user=pwd.getpwuid(os.getuid()).pw_name,size=15,sha256='0'*64))
+        assert not destination.exists()
+        assert source.exists()
+        assert not list(tmp_path.glob('.caf-fusion-commit-*'))
+    finally:
+        source.unlink(missing_ok=True)
 
 
 def test_guest_export_is_private_bounded_and_snapshot_stable(tmp_path):

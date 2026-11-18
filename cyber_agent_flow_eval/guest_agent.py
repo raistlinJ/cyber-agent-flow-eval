@@ -300,11 +300,39 @@ print(json.dumps({'python': sys.version, 'executable': sys.executable, 'dependen
                 or source.stat().st_uid != user.pw_uid
                 or path.exists() or path.is_symlink() or not path.parent.is_dir()):
             raise ValueError('Invalid native upload staging file')
-        if file_identity(source) != expected:
-            raise ValueError('Native upload checksum mismatch')
-        os.replace(source, path)
-        path.chmod(0o644)
-        return expected
+        # /tmp may be tmpfs while the trial workspace lives under /var. Copy
+        # into an exclusive file on the destination filesystem before atomic
+        # publication; a direct rename would fail with EXDEV in that layout.
+        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        staging = None
+        try:
+            with os.fdopen(source_fd, 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != user.pw_uid:
+                    raise ValueError('Invalid native upload staging file')
+                fd, temporary = tempfile.mkstemp(prefix='.caf-fusion-commit-', dir=path.parent)
+                staging = Path(temporary)
+                total, digest = 0, hashlib.sha256()
+                with os.fdopen(fd, 'wb') as target:
+                    while block := stream.read(min(65536, expected['size'] - total + 1)):
+                        total += len(block)
+                        if total > expected['size']:
+                            raise ValueError('Native upload exceeds expected size')
+                        digest.update(block)
+                        target.write(block)
+                    if {'size': total, 'sha256': digest.hexdigest()} != expected:
+                        raise ValueError('Native upload checksum mismatch')
+                    target.flush()
+                    os.fchown(target.fileno(), user.pw_uid, user.pw_gid)
+                    os.fchmod(target.fileno(), 0o644)
+            # Both paths are on the destination filesystem. Exclusive linking
+            # also prevents overwriting a file created during verification.
+            os.link(staging, path)
+            source.unlink()
+            return expected
+        finally:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
     if op == 'unpack_inputs':
         archive = Path(data['path'])
         root = Path(data['destination'])
