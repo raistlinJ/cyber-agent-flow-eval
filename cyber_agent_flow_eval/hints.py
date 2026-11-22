@@ -262,15 +262,23 @@ class HintController:
         observation = None
         if self.monitor is not None and current_step:
             observation = self.monitor.observations.get(current_step["id"])
-        lines = []
-        if observation and observation.get("summary"):
-            lines.append("What I observed: " + observation["summary"].strip())
-        if candidate.get("interpretation"):
-            lines.append("What that suggests: " + candidate["interpretation"].strip())
-        lines.append("What I would do next: " + candidate["next_action"].strip())
-        if candidate.get("success_signal"):
-            lines.append("What would confirm progress: " + candidate["success_signal"].strip())
-        return "\n".join(lines), observation
+        fields = (
+            (observation or {}).get("summary"),
+            candidate.get("interpretation"),
+            candidate["next_action"],
+            candidate.get("success_signal"),
+        )
+        parts = [field.strip() for field in fields if field and field.strip()]
+        if not parts:
+            return candidate["text"], observation
+        message = parts[0]
+        for previous, part in zip(parts, parts[1:]):
+            if "\n" in previous or "\n" in part:
+                message += "\n\n"
+            else:
+                message += " " if previous.endswith((".", "?", "!", "…")) else ". "
+            message += part
+        return message, observation
 
     def save(self):
         write_json(

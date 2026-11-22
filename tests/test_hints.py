@@ -300,11 +300,11 @@ def test_structured_coaching_is_composed_as_a_teammate_update(tmp_path):
     released = controller.respond(request(1))['hint']
 
     assert released == (
-        'What that suggests: The endpoint is the strongest lead.\n'
-        'What I would do next: Inspect the endpoint response and headers.\n'
-        'What would confirm progress: A response containing the target proof.'
+        'The endpoint is the strongest lead. Inspect the endpoint response and headers. '
+        'A response containing the target proof.'
     )
     event = read_json(tmp_path / 'assistance.json')['events'][0]
+    assert event['text'] == released
     assert event['tier'] == 'low' and event['source'] == 'catalog_assistance'
 
 
@@ -326,12 +326,12 @@ def test_teammate_update_uses_only_monitor_observation(tmp_path):
     controller = HintController(
         tmp_path, {'challenge_plan': plan}, {'type': 'rubric', 'expected': rubric})
     controller.monitor = SimpleNamespace(observations={'step-001': {
-        'summary': 'Plain HTTP reset while the TLS handshake succeeded.',
+        'summary': 'Plain HTTP reset while the TLS handshake succeeded',
         'evidence': [{'file': 'events.jsonl', 'offset': 10, 'limit': 90}],
     }})
 
     text, observation = controller._teammate_hint(controller.hints[0], plan['steps'][0])
 
-    assert text.startswith('What I observed: Plain HTTP reset while the TLS handshake succeeded.')
-    assert 'What I would do next: Inspect the HTTPS response.' in text
+    assert text == ('Plain HTTP reset while the TLS handshake succeeded. TLS is the stronger lead. '
+                    'Inspect the HTTPS response. A response containing the proof.')
     assert observation['evidence'][0]['file'] == 'events.jsonl'
