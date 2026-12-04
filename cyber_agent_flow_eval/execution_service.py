@@ -137,6 +137,13 @@ async def execute(config, directory):
     budget = ActivityBudget(limits.get('wall_seconds', float('inf')))
     session_class = load_session(config['engine'])
     session_options = {}
+    final_answer_turns = limits.get('final_answer_turns', 0)
+    if final_answer_turns:
+        signature = inspect.signature(session_class).parameters
+        if 'final_answer_turns' not in signature or 'final_answer_format' not in signature:
+            raise ValueError('Reserved final-answer turns require an updated cyber-agent-flow checkout on the participant VM')
+        session_options['final_answer_turns'] = final_answer_turns
+        session_options['final_answer_format'] = config.get('final_answer_format')
     if limits.get('auto_approve_dangerous', False):
         if 'auto_approve_dangerous' not in inspect.signature(session_class).parameters:
             raise ValueError('Unattended actions require a CAF checkout supporting auto_approve_dangerous on the participant VM')
@@ -151,6 +158,14 @@ async def execute(config, directory):
         guidance_text=config['guidance'], reveal_network_policy=limits.get('reveal_network_policy', False),
         **session_options,
     )
+    generated_tools = config.get('generated_tools', [])
+    if not isinstance(generated_tools, list) or len(generated_tools) > 3:
+        raise ValueError('Expected at most three selected generated tools')
+    generated_tools_json = json.dumps(generated_tools, separators=(',', ':'), allow_nan=False)
+    if len(generated_tools_json.encode('utf-8')) > 131072:
+        raise ValueError('Selected generated tools exceed the evaluation size limit')
+    previous_generated_tools = os.environ.get('CAF_EVAL_GENERATED_TOOLS')
+    os.environ['CAF_EVAL_GENERATED_TOOLS'] = generated_tools_json
     recorder = None
     status = 'completed'
     try:
@@ -208,10 +223,16 @@ async def execute(config, directory):
         status = 'error'
         errors.append(f'{type(exc).__name__}: {exc}')
     finally:
-        await session.stop()
-        # start() may fail after opening the transport but before _started=True.
-        if session._exit_stack:
-            await session._exit_stack.aclose()
+        try:
+            await session.stop()
+            # start() may fail after opening the transport but before _started=True.
+            if session._exit_stack:
+                await session._exit_stack.aclose()
+        finally:
+            if previous_generated_tools is None:
+                os.environ.pop('CAF_EVAL_GENERATED_TOOLS', None)
+            else:
+                os.environ['CAF_EVAL_GENERATED_TOOLS'] = previous_generated_tools
     if recorder:
         errors.extend(recorder.storage_errors)
     if errors and status == 'completed':

@@ -191,6 +191,43 @@ def service_control(data):
 
 def _dispatch(data):
     op = data['op']
+    if op == 'root_mcp_preflight':
+        user = data.get('user')
+        policy = data.get('network_policy')
+        timeout = data.get('tool_timeout')
+        if (not isinstance(user, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user)
+                or not isinstance(policy, dict) or set(policy) != {'allow', 'disallow'}
+                or any(not isinstance(policy[key], list) or len(policy[key]) > 64 or
+                       any(not isinstance(item, str) or len(item) > 253 for item in policy[key])
+                       for key in ('allow', 'disallow'))
+                or type(timeout) is not int or not 1 <= timeout <= 3600):
+            raise ValueError('Invalid fixed root MCP preflight request')
+        account = pwd.getpwnam(user)
+        environment = {
+            'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'HOME': account.pw_dir, 'USER': user, 'LOGNAME': user,
+            'MCP_CURRENT_RUN_ID': 'preflight',
+            'MCP_NETWORK_POLICY': json.dumps(policy, separators=(',', ':')),
+            'MCP_TOOL_TIMEOUT': str(timeout),
+            'CAF_EVAL_GENERATED_TOOLS': '[]',
+        }
+        try:
+            result = subprocess.run(
+                ['/usr/bin/sudo', '-n', '/usr/local/sbin/caf-root-mcp', '--preflight'],
+                capture_output=True, text=True, timeout=30, env=environment,
+                user=account.pw_uid, group=account.pw_gid, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError('Root MCP launcher preflight could not run') from exc
+        if result.returncode or len(result.stdout) > 4096:
+            raise ValueError('Root MCP launcher preflight failed')
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError as exc:
+            raise ValueError('Root MCP launcher returned an invalid preflight receipt') from exc
+        if receipt.get('status') != 'ready' or receipt.get('uid') != 0 or receipt.get('selected_generated_tools') != 0:
+            raise ValueError('Root MCP launcher did not attest root native-tool access')
+        return {'status': 'ready', 'uid': 0, 'selected_generated_tools': 0,
+                'launcher': '/usr/local/sbin/caf-root-mcp'}
     if op == 'hint_request':
         path = Path(data['path']) / 'hint-request.json'
         if not path.exists():
@@ -221,6 +258,14 @@ def _dispatch(data):
         for name in ('mcp_client.py', 'mcp_kali.py', 'session_logger.py'):
             if not (root / name).is_file():
                 raise ValueError(f'Missing CAF file: {name}')
+        launcher = data['engine'].get('mcp_server_command')
+        if launcher:
+            executable = Path(launcher[0])
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                raise ValueError('Configured MCP launcher executable is unavailable on the participant VM')
+            for argument in launcher[1:]:
+                if argument.startswith('/') and argument.endswith('.py') and not Path(argument).is_file():
+                    raise ValueError('Configured MCP launcher Python module is unavailable on the participant VM')
         try:
             tree = ast.parse((root / 'mcp_client.py').read_text())
             session = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MCPSession')

@@ -52,6 +52,30 @@ def test_schedule_and_frozen_guidance(specification):
     assert spec['conditions'][0]['artifact_hash'] != spec['conditions'][1]['artifact_hash']
 
 
+def test_live_generated_tools_and_final_turns_are_frozen_in_trial_inputs(specification, tmp_path):
+    raw = yaml.safe_load(specification.read_text())
+    raw['execution']['final_answer_turns'] = 2
+    raw['engine']['mcp_server_command'] = [raw['engine']['python'],
+        str(Path(raw['engine']['path']) / 'mcp_composite.py'), raw['engine']['path']]
+    generated = {'kind': 'tool', 'name': 'extract-flags',
+                 'description': 'Extract distinct observed flags.', 'operation': 'unique_flags'}
+    raw['conditions'][1]['generated_tools'] = [generated]
+    specification.write_text(yaml.safe_dump(raw))
+
+    spec = resolve(specification)
+    assert spec['execution']['final_answer_turns'] == 2
+    assert spec['conditions'][0]['generated_tools'] == []
+    assert spec['conditions'][1]['generated_tools'] == [generated]
+    assert spec['conditions'][0]['artifact_hash'] != spec['conditions'][1]['artifact_hash']
+    run(specification, tmp_path / 'results', launcher=successful_worker)
+    inputs = sorted((tmp_path / 'results').glob('trials/*/attempt-*/input.json'))
+    assert len(inputs) == 2
+    payloads = [json.loads(path.read_text()) for path in inputs]
+    assert sorted(len(item['generated_tools']) for item in payloads) == [0, 1]
+    assert all(item['execution']['final_answer_turns'] == 2 for item in payloads)
+    assert all('mcp_composite.py' in item['server_command'] for item in payloads)
+
+
 @pytest.mark.parametrize('change', ['unknown', 'duplicate', 'budget', 'seed'])
 def test_invalid_spec_rejected(specification, change):
     raw = yaml.safe_load(specification.read_text())

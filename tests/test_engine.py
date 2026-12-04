@@ -37,6 +37,18 @@ def test_engine_validation_preserves_python_symlink(engine_copy, tmp_path):
     assert 'allowed_tools, guidance_text, reveal_network_policy' in str(failure.value)
 
 
+def test_engine_accepts_trusted_mcp_command_argv(engine_copy, tmp_path):
+    command = [sys.executable, str(engine_copy / 'mcp_kali.py')]
+    result = resolve_engine({'path': str(engine_copy), 'python': sys.executable,
+                             'mcp_server_command': command}, tmp_path)
+    assert result['mcp_server_command'] == command
+    assert resolve_engine({'path': str(engine_copy), 'python': sys.executable,
+                           'mcp_server_command': command}, tmp_path, remote=True)['mcp_server_command'] == command
+    with pytest.raises(ValueError, match='mcp_server_command'):
+        resolve_engine({'path': str(engine_copy), 'python': sys.executable,
+                        'mcp_server_command': ['python3', 'mcp_kali.py']}, tmp_path)
+
+
 @pytest.mark.parametrize('options,missing', [
     ('', 'allowed_tools, guidance_text, reveal_network_policy'),
     (', *, allowed_tools=None, guidance_text=None', 'reveal_network_policy'),

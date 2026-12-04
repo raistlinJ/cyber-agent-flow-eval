@@ -12,14 +12,20 @@ REQUIRED_OPTIONS = {'allowed_tools', 'guidance_text', 'reveal_network_policy'}
 
 
 def resolve_engine(config, base, *, remote=False):
-    if not isinstance(config, dict) or set(config) - {'path', 'python'} or 'path' not in config:
-        raise ValueError('engine requires path and accepts optional python')
-    if any(not isinstance(value, str) or not value.strip() for value in config.values()):
+    if not isinstance(config, dict) or set(config) - {'path', 'python', 'mcp_server_command'} or 'path' not in config:
+        raise ValueError('engine requires path and accepts optional python and mcp_server_command')
+    if any(not isinstance(config.get(key), str) or not config[key].strip() for key in ('path', 'python') if key in config):
         raise ValueError('engine.path and engine.python must be nonempty paths')
+    command = config.get('mcp_server_command')
+    if command is not None:
+        if (not isinstance(command, list) or not command or
+                any(not isinstance(item, str) or not item or any(c in item for c in '\n\r\0') for item in command) or
+                not Path(command[0]).is_absolute() or '..' in Path(command[0]).parts):
+            raise ValueError('engine.mcp_server_command must be an argv list with an absolute executable path')
     if remote:
         from pathlib import PurePosixPath
-        if 'python' not in config or any(not PurePosixPath(v).is_absolute() or '..' in PurePosixPath(v).parts
-                                        or any(c in v for c in '\n\r\0') for v in config.values()):
+        if 'python' not in config or any(not PurePosixPath(config[k]).is_absolute() or '..' in PurePosixPath(config[k]).parts
+                                        or any(c in config[k] for c in '\n\r\0') for k in ('path', 'python')):
             raise ValueError('Remote engine.path and engine.python require absolute guest paths')
         return dict(config)
     root = (Path(base) / Path(config['path']).expanduser()).resolve()
@@ -43,7 +49,7 @@ def resolve_engine(config, base, *, remote=False):
                              'update this cyber-agent-flow checkout or correct engine.path and engine.python')
     except (SyntaxError, StopIteration) as exc:
         raise ValueError('Cannot find a compatible MCPSession in engine.path') from exc
-    return {'path': str(root), 'python': executable}
+    return {'path': str(root), 'python': executable, **({'mcp_server_command': command} if command else {})}
 
 
 def runtime_identity(engine):

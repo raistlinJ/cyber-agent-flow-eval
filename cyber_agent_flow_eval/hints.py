@@ -1,13 +1,15 @@
 """Host-owned progressive assistance. Never upload this policy or its facts to CAF."""
 
 import hashlib
+import html
 import json
+import re
 import time
 from datetime import datetime, timezone
 from .storage import write_json, read_json
 
 POLICY = {
-    "version": 2,
+    "version": 3,
     "stalled_turns": 2,
     "max_hints": 12,
     "max_tries_before_solution": 6,
@@ -47,6 +49,70 @@ def resolve_policy(execution=None):
     return policy
 
 
+_ANSWER_SECTION = re.compile(
+    r"^\s{0,3}(?:#{1,6}\s*)?(?:facilitator answer check|facilitator reference"
+    r"(?: for this challenge)?|current challenge answer\s*/\s*flag|"
+    r"exact answer\s*/\s*flag to submit|expected flag)\s*:?\s*.*$",
+    re.I,
+)
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_FACILITATOR_DETAILS = re.compile(
+    r"<details\b[^>]*>\s*<summary>\s*Facilitator answer check\s*</summary>.*?</details>",
+    re.I | re.S,
+)
+_RELEASE_EVENT_FIELDS = frozenset({
+    "id", "source", "solution", "node_id", "step_id", "fact_id", "stage",
+    "requires", "final_fact", "reveals_fact", "tier", "sequence",
+    "interpretation", "next_action", "success_signal",
+})
+
+
+def procedure_only_solution(text, answer_values):
+    """Keep facilitator procedure without releasing answer checks or verifier values."""
+    text = _FACILITATOR_DETAILS.sub("", text)
+    kept, in_answer_section = [], False
+    for line in text.splitlines():
+        if _ANSWER_SECTION.match(line):
+            in_answer_section = True
+            continue
+        if in_answer_section and _HEADING.match(line):
+            in_answer_section = False
+        if not in_answer_section:
+            kept.append(line)
+    result = "\n".join(kept)
+    for answer in sorted({value for value in answer_values if value}, key=len, reverse=True):
+        variants = {answer, html.escape(answer), json.dumps(answer, ensure_ascii=False)[1:-1]}
+        if len(answer) < 4:
+            # A one-character verifier value could occur throughout ordinary
+            # prose or commands. Withhold the whole solution if it still occurs.
+            if any(variant and variant in result for variant in variants):
+                return ""
+            continue
+        for variant in variants:
+            if variant:
+                replacement = "[withheld]" if variant not in "[withheld]" else ""
+                result = result.replace(variant, replacement)
+    return result.strip()
+
+
+def teammate_artifact(artifact):
+    """Turn a private fact schema label into a natural noun phrase."""
+    match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\(([^()\n]{1,100})\)", artifact)
+    if not match:
+        return artifact if artifact.lower().startswith("the ") else "the " + artifact
+    kind, subject = match.groups()
+    subject = subject.replace("_", " ").replace("-", " ").strip()
+    kind_lower = kind.lower().replace("_", "")
+    if kind_lower == "apikey":
+        return f"the {subject} API key"
+    if kind_lower == "credential":
+        return f"the {subject}"
+    if kind_lower == "hostname":
+        return "the host name" if subject.lower() == "host" else f"the {subject} host name"
+    kind_words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", kind).replace("_", " ").lower()
+    return f"the {subject} {kind_words}"
+
+
 class HintController:
     def __init__(
         self,
@@ -81,6 +147,7 @@ class HintController:
         self.active_step = None
         self.step_started_turn = 0
         self.plan = metadata.get("challenge_plan") or (task or {}).get("challenge_plan")
+        self.objective_requires = metadata.get("objective_requires", {})
         self.monitor = None
         self.monitor_error = None
         answers = (
@@ -91,6 +158,13 @@ class HintController:
             ]
             if verifier["type"] == "rubric"
             else list(strings(verifier.get("expected")))
+        )
+        answers.extend(
+            value
+            for item in metadata.get("challenge_solutions", [])
+            if isinstance(item, dict) and isinstance(item.get("completion_values"), list)
+            for value in item["completion_values"]
+            if isinstance(value, str)
         )
 
         def safe(text):
@@ -115,11 +189,12 @@ class HintController:
             )
             # A fact never requires itself to be revealed.
             requirements.discard(fact["id"])
-            pointer = f"Look for the {fact['artifact']} needed for the objective."
+            label = teammate_artifact(fact["artifact"])
+            pointer = f"I'd look for {label} to move this objective forward."
             evidence = (
-                f"For {fact['artifact']}, inspect this evidence: {fact['evidence']}"
+                f"For {label}, I'd check this lead: {fact['evidence']}"
             )
-            reveal = f"Required fact supplied by the evaluator: {fact['artifact']} = {fact['value']}"
+            reveal = f"I found {label}: {fact['value']}. Try it on this objective."
             for stage, text in enumerate((pointer, evidence, reveal), 1):
                 if safe(text):
                     self.hints.append(
@@ -195,8 +270,8 @@ class HintController:
                     solution=True,
                 )
             )
-        # Older packages and the samples can still provide the reviewed task
-        # procedure and exact verifier answer when no facilitator section exists.
+        # Older packages and samples can still supply the reviewed procedure.
+        # The verifier answer is stripped before any participant release.
         if (
             not self.solutions
             and self.hints
@@ -235,6 +310,13 @@ class HintController:
                             text=step["solution"],
                         )
                     )
+        answer_values = answers + [
+            value for solution in self.solutions
+            for value in solution.get("completion_values", [])
+        ]
+        for solution in self.solutions:
+            solution["text"] = procedure_only_solution(solution["text"], answer_values)
+        self.solutions = [solution for solution in self.solutions if solution["text"]]
         self.available = bool(self.hints or self.solutions)
         if (
             task
@@ -494,6 +576,10 @@ class HintController:
                 or turn - self.last_progress >= self.policy["stalled_turns"]
             )
         ):
+            needed_facts = (
+                set(self.objective_requires.get(current_step["node_id"], []))
+                if current_step else set()
+            )
             eligible = [
                 item
                 for item in self.hints
@@ -503,6 +589,7 @@ class HintController:
                     not self.plan
                     or current_step
                     and item.get("step_id") in (None, current_step["id"])
+                    and (not item.get("fact_id") or item["fact_id"] in needed_facts)
                 )
                 and set(item.get("requires", [])) <= self.known
                 and (solution_due or not item.get("final_fact"))
@@ -520,11 +607,16 @@ class HintController:
                 if solution_due
                 else None
             )
+            if current_step:
+                eligible.sort(key=lambda item: (
+                    0 if item.get("fact_id") in needed_facts else 1,
+                    0 if item.get("step_id") == current_step["id"] else 1,
+                ))
             candidate = candidate or next(iter(eligible), None)
         if candidate:
             hint, observation = self._teammate_hint(candidate, current_step)
             event = dict(
-                candidate,
+                {key: value for key, value in candidate.items() if key in _RELEASE_EVENT_FIELDS},
                 text=hint,
                 turn=turn,
                 at=datetime.now(timezone.utc).isoformat(),

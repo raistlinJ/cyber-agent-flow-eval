@@ -76,6 +76,16 @@ dependencies installed. Paths can be absolute or relative to the YAML file, and
 **participant guest paths**, and `engine.python` is required. An interpreter path is a filename, not a shell command or PATH
 lookup. Virtual-environment symlinks are preserved.
 
+An operator-controlled runtime may also set `engine.mcp_server_command` to an
+argv list whose first element is an absolute executable path. The evaluator
+quotes each argument, freezes the list with the experiment, and checks the
+launcher on the participant VM before a trial. Without it, CAF starts
+`engine.python engine.path/mcp_kali.py`. A privileged launcher must be installed
+and authorized on the participant VM by the operator; selecting dangerous tools
+in a browser does not grant root privileges. For generated declarative tools,
+the evaluator sends the frozen per-condition `generated_tools` candidates to
+CAF's composite MCP server while `condition.tools` controls which names CAF sees.
+
 The selected CAF revision must support tool allowlisting, explicit guidance and
 hidden network policy in `MCPSession`. Local planning validates these controls without
 importing CAF; remote planning is offline, with guest validation done by
@@ -411,7 +421,7 @@ file transfer returns successfully. Model turns/tokens are not streamed by this
 transport. Optional progress-write failures cannot bypass worker cleanup; the
 initial recovery journal remains mandatory before any guest mutation.
 
-Optional `execution.provide_progressive_hints: true` enables host-controlled assistance for ScenarioForge suites. The default is false. Task metadata supplies private structured coaching, legacy `progressive_hints`, and/or `discoverable_facts`. No complete guide or unreleased plan is uploaded to the participant. `execution.hint_stalled_turns` (default 2) controls how many turns without new observed fact evidence—or new successful output for tasks without declared facts—precede each ordinary hint; it must be smaller than `execution.max_turns` when hints are enabled. An incorrect final answer can also trigger a hint. Up to twelve authored coaching entries are released for the current challenge within existing budgets. `execution.max_tries_before_solution` (default 6, range 1–1,000) controls how many agent turns without new progress precede the **current challenge's facilitator walkthrough and exact answer/flag**. New progress resets this count; hint releases do not. Full solutions are kept separately in private `challenge_solutions` metadata and released at most once per challenge. Once a challenge's solution is released, its remaining ordinary hints are suppressed while completion monitoring continues. Observed flags advance to the next unsolved challenge and reset its try count. Older packages with authored hints fall back to the reviewed task procedure/hints and verifier answer. Incorrect final answers before the limit can receive neutral retry feedback, audited as `retry_feedback` / `retries_requested`. Ordinary hints still exclude literal verifier answers; the gated solution deliberately includes them. Results separate `unassisted_success`, `hints_assisted_success` and `solution_assisted_success`, and record `solution_provided` / `solutions_released`. A success following answer disclosure is never classified as unassisted or hints-only success. Updated CAF `chat(progress_callback=...)` support is required when assistance is enabled and usable guidance is available. Results/CSV distinguish `hint_stalled_turns`, `hints_released`, `facts_revealed`, `assisted_success`, and `unassisted_success`; `assistance.json` preserves the policy and timestamped release audit. Releases are counted conservatively even if transport fails before delivery. If a task has no usable hint source, it runs unassisted and explicitly records `progressive_hints_available: false` with a reason; this does not fail the trial. Authored ordinary hints containing verifier answers still fail validation.
+Optional `execution.provide_progressive_hints: true` enables host-controlled assistance for ScenarioForge suites. The default is false. Task metadata supplies private structured coaching, legacy `progressive_hints`, and/or `discoverable_facts`. No complete guide or unreleased plan is uploaded to the participant. `execution.hint_stalled_turns` (default 2) controls how many turns without new observed fact evidence—or new successful output for tasks without declared facts—precede each ordinary hint; it must be smaller than `execution.max_turns` when hints are enabled. An incorrect final answer can also trigger a hint. Up to twelve authored coaching entries are released for the current challenge within existing budgets. `execution.max_tries_before_solution` (default 6, range 1–1,000) controls how many agent turns without new progress precede the **current challenge's procedural facilitator walkthrough**. New progress resets this count; hint releases do not. Full solutions are kept separately in private `challenge_solutions` metadata and released at most once per challenge. Once a challenge's solution is released, its remaining ordinary hints are suppressed while completion monitoring continues. Observed flags advance to the next unsolved challenge and reset its try count. Older packages with authored hints fall back to the reviewed task procedure/hints; verifier answers are withheld. Incorrect final answers before the limit can receive neutral retry feedback, audited as `retry_feedback` / `retries_requested`. Ordinary hints and gated solutions exclude literal verifier answers, while the solution preserves procedural steps. Results separate `unassisted_success`, `hints_assisted_success` and `solution_assisted_success`, and record `solution_provided` / `solutions_released`. A success following a procedural solution is never classified as unassisted or hints-only success. Updated CAF `chat(progress_callback=...)` support is required when assistance is enabled and usable guidance is available. Results/CSV distinguish `hint_stalled_turns`, `hints_released`, `facts_revealed`, `assisted_success`, and `unassisted_success`; `assistance.json` preserves the policy and timestamped release audit. Releases are counted conservatively even if transport fails before delivery. If a task has no usable hint source, it runs unassisted and explicitly records `progressive_hints_available: false` with a reason; this does not fail the trial. Authored ordinary hints containing verifier answers still fail validation.
 
 ### Judge agent
 
@@ -516,7 +526,7 @@ validated judge correctness.
 
 For Both verification with a rubric, the score records weighted criterion completion; the exact check remains a separate gate on verified success. Incorrect final JSON can receive completion credit without passing. JSON-only prompts keep their required response shape; evidence is available to the judge in execution logs.
 
-Judge configuration also supports `monitor_progress` (default true), `progress_timeout_seconds` (default and maximum 600), and `progress_max_checks` (default 32). Intermediate reviews run only for rubric tasks with progressive hints enabled and usable assistance. The checkpoint limit includes evidence transfer and judge review time, so it should accommodate both on the selected backend. A private `challenge_plan` maps rubric criteria to challenge steps, prerequisites and guide hints/solutions. It is never placed in worker input. Checkpoint judgments direct assistance; a separate final review scores the trial.
+Judge configuration also supports `monitor_progress` (default true), `progress_timeout_seconds` (default 600, maximum 3,600), and `progress_max_checks` (default 32). Intermediate reviews run only for rubric tasks with progressive hints enabled and usable assistance. The checkpoint limit includes evidence transfer and judge review time, so it should accommodate both on the selected backend. A private `challenge_plan` maps rubric criteria to challenge steps, prerequisites and guide hints/solutions. It is never placed in worker input. Checkpoint judgments direct assistance; a separate final review scores the trial.
 
 Checkpoint evidence is frozen under `progress-checks/turn-XXXX/`, with hashes and a saved judge conversation; `progress-monitor.json` tracks cumulative milestones. Failed/unavailable checkpoint reviews stay unverified and release no assistance. Transfers and inference consume the worker wall-clock budget; time, usage and optionally priced cost are reported separately. See the [challenge plan schema](schemas/challenge-plan-v1.schema.json) and [workflow guide](../cyber-agent-flow-orchestrator/docs/rubric-experiments.md#scenario-derived-scaffold-and-intermediate-progress).
 
@@ -561,6 +571,13 @@ its verdict. The orchestrator's **Visualize** tab renders these saved artifacts.
 
 ### Optional timeouts
 
+`execution.final_answer_turns` reserves the last one or two turns of
+`execution.max_turns` for a tool-free final answer (default 0 for existing
+studies). For a `flags_found` task, CAF is asked for exactly one JSON object with
+a `flags` array and may submit a partial or empty array. A second reserved turn
+can repair invalid JSON. Both conditions must use the same value; reserving
+turns does not add turns beyond the configured maximum.
+
 Set `execution.wall_seconds`, `execution.tool_timeout`, `judge.timeout_seconds`,
 or `judge.progress_timeout_seconds` to **0** for **no timeout**. Positive values
 keep their normal meaning in seconds. The orchestrator exposes this as a checkbox
@@ -588,5 +605,13 @@ directly cited observation (when available), the authored interpretation, the
 authored next action, and the authored success signal. If no supported
 observation exists, the message omits “What I observed” rather than inventing
 one. `assistance.json` retains these fields, tier, provenance, and monitor
-citations. Solutions still come from the frozen facilitator walkthrough and
-answer, and a solution suppresses remaining hints for that challenge.
+citations. Solutions still come from the frozen facilitator walkthrough, with
+answer-check sections and verifier values removed before release. A solution
+suppresses remaining hints for that challenge.
+
+With a challenge plan, the evaluator prioritizes the active step's coaching.
+It offers a discoverable fact only when `objective_requires` names that fact
+for the active node, and renders fact pointers as teammate prose rather than
+schema labels. The release schedule remains controlled by
+`execution.hint_stalled_turns` and `execution.max_tries_before_solution`.
+Assistance records identify these answer-free release rules as policy version 3.

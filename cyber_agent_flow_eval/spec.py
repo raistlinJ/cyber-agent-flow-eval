@@ -113,7 +113,7 @@ def resolve(path):
     # Saved experiments can still carry the retired reviewer checkbox.
     if isinstance(execution, dict) and type(execution.pop('human_hint_review', False)) is not bool:
         raise ValueError('human_hint_review must be a boolean')
-    fields(execution, ['wall_seconds', 'max_turns', 'tool_timeout', 'context_window', 'network_policy', 'target_lock', 'reveal_network_policy', 'progress_seconds', 'provide_progressive_hints', 'auto_approve_dangerous', 'hint_stalled_turns', 'max_tries_before_solution'],
+    fields(execution, ['wall_seconds', 'max_turns', 'tool_timeout', 'context_window', 'network_policy', 'target_lock', 'reveal_network_policy', 'progress_seconds', 'provide_progressive_hints', 'auto_approve_dangerous', 'hint_stalled_turns', 'max_tries_before_solution', 'final_answer_turns'],
            ['wall_seconds', 'max_turns', 'network_policy', 'target_lock'], 'execution')
     if type(execution.get('provide_progressive_hints', False)) is not bool:
         raise ValueError('provide_progressive_hints must be a boolean')
@@ -133,6 +133,10 @@ def resolve(path):
     execution['progress_seconds'] = sorted(checkpoints)
     for key in ['max_turns', 'context_window']:
         positive(execution[key], key)
+    final_answer_turns = execution.setdefault('final_answer_turns', 0)
+    if (type(final_answer_turns) is not int or final_answer_turns < 0 or
+            final_answer_turns > 2 or final_answer_turns >= execution['max_turns']):
+        raise ValueError('execution.final_answer_turns must be 0, 1 or 2 and less than max_turns')
     for key in ['wall_seconds', 'tool_timeout']:
         if type(execution[key]) is not int or execution[key] < 0:
             raise ValueError(key + ' must be a nonnegative integer; 0 means no timeout')
@@ -189,12 +193,18 @@ def resolve(path):
                     if not verifier['expected']:
                         raise ValueError('contains_all requires at least one check')
             else:
-                fields(item, ['id', 'tools', 'catalog', 'guidance_files', 'provide_progressive_hints'], ['id', 'tools', 'catalog'], 'condition')
+                fields(item, ['id', 'tools', 'catalog', 'guidance_files', 'provide_progressive_hints', 'generated_tools'], ['id', 'tools', 'catalog'], 'condition')
                 if 'provide_progressive_hints' in item and type(item['provide_progressive_hints']) is not bool:
                     raise ValueError('Condition provide_progressive_hints must be boolean')
                 strings(item['tools'], 'tools')
                 if len(set(item['tools'])) != len(item['tools']):
                     raise ValueError('Duplicate tool selection')
+                generated_tools = item.setdefault('generated_tools', [])
+                if (not isinstance(generated_tools, list) or len(generated_tools) > 3 or
+                        any(not isinstance(tool, dict) or tool.get('kind') != 'tool' for tool in generated_tools)):
+                    raise ValueError('Condition generated_tools must contain at most three tool candidates')
+                if generated_tools and not spec['engine'].get('mcp_server_command'):
+                    raise ValueError('Generated tools require a trusted engine.mcp_server_command')
                 catalog = json.loads((path.parent / item.pop('catalog')).read_text())
                 if not isinstance(catalog, dict) or not isinstance(catalog.get('tools'), list):
                     raise ValueError('Catalog must contain a tools list')
@@ -204,7 +214,8 @@ def resolve(path):
                     {'name': Path(p).name, 'text': (path.parent / p).read_text()}
                     for p in item.pop('guidance_files', [])
                 ]
-                item['artifact_hash'] = digest({'catalog': catalog, 'guidance': item['guidance_snapshot'], 'tools': item['tools']})
+                item['artifact_hash'] = digest({'catalog': catalog, 'guidance': item['guidance_snapshot'],
+                                                'tools': item['tools'], 'generated_tools': generated_tools})
             identifier(item['id'])
             if item['id'] in seen:
                 raise ValueError(f'Duplicate {kind} ID: {item["id"]}')

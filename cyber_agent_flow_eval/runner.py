@@ -346,9 +346,12 @@ def run(spec_path, output, *, resume=False, retry_failed=False, launcher=launch,
                 participant_execution['assistance_timeout_seconds'] = checkpoint_timeout + 60 if checkpoint_timeout else 0
             participant = {'model': spec['model'], 'execution': participant_execution, 'engine': spec['engine'],
                            'prompt': task['prompt'], 'tools': condition['tools'],
+                           'final_answer_format': task['verifier']['type'] if task['verifier']['type'] == 'flags_found' else None,
                            'guidance': '\n\n'.join(g['text'] for g in condition['guidance_snapshot']),
+                           'generated_tools': condition.get('generated_tools', []),
                            'run_id': f'{trial["trial_id"]}-attempt-{number:04d}',
-                           'server_command': shlex.join([spec['engine']['python'], str(Path(spec['engine']['path']) / 'mcp_kali.py')])}
+                           'server_command': shlex.join(spec['engine'].get('mcp_server_command') or
+                                [spec['engine']['python'], str(Path(spec['engine']['path']) / 'mcp_kali.py')])}
             if task.get('rubric') and 'Challenge requirements:' not in participant['prompt']:
                 from .rubric import participant_scaffold
                 participant['prompt'] += '\n\n' + participant_scaffold(task['rubric'])
