@@ -301,14 +301,14 @@ def _completion(config, messages, timeout, on_delta=None):
     base = model['url'].rstrip('/')
     ollama = model['provider'] == 'ollama_direct'
     verdict_only = config.get('_verdict_only')
-    schema = (verdict_action_schema(**verdict_only) if verdict_only else action_schema())
+    schema = config.get('_response_schema') or (verdict_action_schema(**verdict_only) if verdict_only else action_schema())
     if ollama:
         endpoint = base if base.endswith('/api/chat') else base + '/api/chat'
-        body = dict(model=model['name'],messages=messages,stream=on_delta is not None,format=schema if verdict_only else 'json',
+        body = dict(model=model['name'],messages=messages,stream=on_delta is not None,format=schema if verdict_only or config.get('_response_schema') else 'json',
                     options={'temperature':0,'num_predict':config['max_tokens']})
     else:
         endpoint = base if base.endswith('/chat/completions') else base + ('/chat/completions' if base.endswith('/v1') else '/v1/chat/completions')
-        body = dict(model=model['name'],messages=messages,temperature=0,max_tokens=config['max_tokens'],response_format={'type':'json_schema', 'json_schema': {'name':'judge_verdict' if verdict_only else 'judge_action', 'strict':False, 'schema':schema}})
+        body = dict(model=model['name'],messages=messages,temperature=0,max_tokens=config['max_tokens'],response_format={'type':'json_schema', 'json_schema': {'name':'resource_selection' if config.get('_response_schema') else 'judge_verdict' if verdict_only else 'judge_action', 'strict':False, 'schema':schema}})
         if on_delta is not None:
             body.update(stream=True, stream_options={'include_usage':True})
         if urllib.parse.urlsplit(endpoint).hostname == 'api.openai.com':
