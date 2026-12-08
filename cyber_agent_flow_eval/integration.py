@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 from .backends import resolve_backend
+from .analysis_reference import development_reference
 from .engine import resolve_engine
 from .proxmox import GuestAgent, ProxmoxBackend
 from .runner import TargetReservation, export, lease, run, source_identity
