@@ -50,6 +50,29 @@ def test_fusion_credentials_never_appear_in_timeout_errors(config,monkeypatch):
     assert 'secret-test' not in str(error.value)
 
 
+def test_fusion_retries_empty_error_guest_upload_once(config, monkeypatch):
+    calls=[]
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1 if len(calls)==1 else 0, '', '')
+    monkeypatch.setattr('cyber_agent_flow_eval.fusion.subprocess.run',run)
+    monkeypatch.setattr('cyber_agent_flow_eval.fusion.time.sleep',lambda _:None)
+    assert GuestAgent(config)._run(9403,'copyFileFromHostToGuest','local','remote')==''
+    assert len(calls)==2
+    assert all('secret-test' in argv for argv in calls)
+
+
+def test_fusion_does_not_retry_reported_guest_upload_error(config, monkeypatch):
+    calls=[]
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, '', 'permission denied')
+    monkeypatch.setattr('cyber_agent_flow_eval.fusion.subprocess.run',run)
+    with pytest.raises(ValueError,match='permission denied'):
+        GuestAgent(config)._run(9403,'copyFileFromHostToGuest','local','remote')
+    assert len(calls)==1
+
+
 def test_fusion_inventory_rejects_public_credentials(config):
     path=Path(config['inventory_file']);path.chmod(0o644)
     with pytest.raises(ValueError,match='owner-only'):inventory(path)

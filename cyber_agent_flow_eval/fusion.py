@@ -110,6 +110,12 @@ class FusionGuestAgent(GuestAgent):
         argv = [self.config.get('vmrun', DEFAULT_VMRUN), '-T', 'fusion', '-gu', row['username'], '-gp', row['password'], operation, row['vmx'], *map(str,args)]
         try:
             result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout or self.config['command_timeout'])
+            # VMware Tools can briefly reject a guest upload without reporting
+            # an error while another guest operation is active. Repeating this
+            # idempotent copy once avoids a false unavailable health result.
+            if operation == 'copyFileFromHostToGuest' and result.returncode and not result.stderr.strip():
+                time.sleep(0.2)
+                result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout or self.config['command_timeout'])
         except (OSError, subprocess.TimeoutExpired):
             # Never stringify the command: vmrun requires the password in argv.
             raise ValueError(f'Fusion {operation} unavailable or timed out') from None
