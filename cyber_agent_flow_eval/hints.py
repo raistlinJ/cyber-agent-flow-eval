@@ -559,13 +559,12 @@ class HintController:
             current if solution_due and current and current["id"] not in used else None
         )
         hint_count = sum(
-            not event.get("solution")
-            and (
-                not self.plan
-                or current_step
+            1 for event in self.events
+            if not event.get("solution")
+            and (not self.plan or (
+                current_step is not None
                 and event.get("step_id") == current_step["id"]
-            )
-            for event in self.events
+            ))
         )
         if (
             candidate is None

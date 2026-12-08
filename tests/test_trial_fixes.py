@@ -115,6 +115,25 @@ def test_defer_stalled_solution_advances_independent_step_without_unlocking_depe
     assert audit['steps'][0]['status']=='deferred'
     assert audit['steps'][1]['eligible'] is False
 
+
+def test_deferred_final_step_returns_without_hint_count_error(tmp_path, monkeypatch):
+    from cyber_agent_flow_eval.hints import HintController
+    from cyber_agent_flow_eval.judge import resolve_judge
+    rubric = dict(version=1, criteria=[dict(id='c0', requirement='Read proof', evidence='Tool output')])
+    plan = dict(version=1, steps=[dict(id='s0', node_id='n0', title='Challenge',
+        criterion_ids=['c0'], requires=[], hints=['Inspect target'], solution='Walkthrough')])
+    task = dict(prompt='Read proof', rubric=rubric, challenge_plan=plan, verification_mode='judge')
+    controller = HintController(tmp_path, dict(challenge_plan=plan), dict(type='rubric', expected=rubric),
+        dict(max_tries_before_solution=1, hint_stalled_turns=1), task=task,
+        judge=resolve_judge(dict(enabled=True, model=dict(provider='openai', url='http://fixture/v1', name='judge'))))
+    monkeypatch.setattr(controller.monitor, 'check', lambda *args: dict(new_progress=False, all_satisfied=False, completed_steps=set()))
+    def request(turn):
+        return dict(sequence=turn, turn=turn, results=[])
+    assert controller.respond(request(1))['hint'] == 'Walkthrough'
+    assert controller.respond(request(2))['hint'] is None
+    assert controller.respond(request(3))['hint'] is None
+    assert controller.deferred_steps == {'s0'}
+
 def test_judge_requests_action_schema_and_falls_back_only_for_capability_rejection(monkeypatch):
     import io
     import urllib.error
