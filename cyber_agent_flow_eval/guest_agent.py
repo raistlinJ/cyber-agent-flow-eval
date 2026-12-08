@@ -8,6 +8,7 @@ import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -98,7 +99,11 @@ def network_transfer(data):
         raise ValueError('Invalid Fusion network transfer')
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_verify_locations(cadata=data['certificate'])
+    # The certificate arrives over the authenticated guest RPC and is pinned
+    # below before any HTTP data moves. An ephemeral cert can be a few seconds
+    # newer than a VM clock, so CA-style date validation is inappropriate.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
     connection = http.client.HTTPSConnection(host, port, context=context, timeout=2)
     try:
         try:
@@ -107,6 +112,13 @@ def network_transfer(data):
             raise  # A certificate failure must never trigger a downgrade.
         except (OSError, socket.timeout):
             return {'unavailable': True}
+        try:
+            expected_cert = ssl.PEM_cert_to_DER_cert(data['certificate'])
+            actual_cert = connection.sock.getpeercert(binary_form=True)
+        except (TypeError, ValueError):
+            raise ssl.SSLCertVerificationError('Invalid pinned Fusion certificate') from None
+        if not actual_cert or not hmac.compare_digest(actual_cert, expected_cert):
+            raise ssl.SSLCertVerificationError('Fusion certificate pin mismatch')
         connection.sock.settimeout(data.get('transfer_timeout', 30))
         path = Path(data['path'])
         digest, size = hashlib.sha256(), 0
